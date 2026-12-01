@@ -172,6 +172,17 @@ sim_interval <- function(estimate, se) {
 }
 
 sim_cima <- function(ag, target, outcome, return_fit = FALSE) {
+  # CIMAgD >= 0.1.3. One CATE common to all trials, fitted with the one-step GMM
+  # weight 1/(n_s seTE^2); the reconstruction and Hansen two-step weightings are
+  # deliberately not used. In the A.6.3 covariance reconstruction (Sigma = NULL),
+  # each trial keeps its own working control mean unless that fit is flagged
+  # (failure, unidentified terms, ill-conditioning, infeasible or active risk
+  # bounds, or zero residual variance) and the common working mean fitted to all
+  # trials' control reports is strictly more stable; ties keep the trial's own
+  # mean. The package makes this choice automatically; a single trial always
+  # keeps its own fit. A fitted binary CATE that leaves [-1, 1] on the target
+  # sample no longer stops the fit: it is returned with a caution (recorded as a
+  # warning), and the reconstruction uses the CATE truncated to [-1, 1].
   fit <- CIMAgD::CIMA(data_agd = ag$reports, mu = ag$mu, mu_se = ag$mu_se,
     Q = target, target = target, formula_cate = ~ X1 + X2 + X3,
     formula_tilting = ~ X1 + X2 + X3 + I(X3^2), outcome = outcome,
@@ -179,12 +190,20 @@ sim_cima <- function(ag, target, outcome, return_fit = FALSE) {
     q_target_shared = TRUE, jacobian_diagnostics = FALSE, tilting_diagnostics = FALSE,
     singularity_method = "none", match_subgroup_proportions = FALSE,
     time_indexed = FALSE, target_subgroups = list(), summaryX = NULL,
-    q_method = "plugin", gmm_method = "one-step", variance = TRUE)
+    q_method = "plugin", method = "common", gmm_method = "one-step", variance = TRUE)
   # variance=TRUE is essential for coverage; bootstrap/copula fitting is unused.
   if (return_fit) return(fit)
   a <- fit$target$estimates
   a <- a[a$subgroup == "overall", ]
-  sim_interval(a$estimate, a$se)
+  # Record the trials that used the common working control mean, the trials whose
+  # working risks were projected onto infeasible bounds, and (binary outcomes) the
+  # share of target points at which the fitted CATE leaves [-1, 1].
+  cate_range <- fit$diagnostics$cate_range
+  structure(sim_interval(a$estimate, a$se),
+            common_control = sum(fit$variance$working_control$model == "common"),
+            infeasible_control = sum(vapply(fit$variance$trials,
+                                            function(x) isTRUE(x$control$projected), logical(1))),
+            cate_outside = if (is.null(cate_range)) NA_real_ else max(cate_range$outside))
 }
 
 sim_ipd <- function(trial, target, outcome, pseudo = FALSE) {
@@ -256,8 +275,14 @@ sim_capture <- function(expr) {
     error <<- conditionMessage(e)
     c(estimate = NA_real_, se = NA_real_, lower = NA_real_, upper = NA_real_)
   })
+  # Working control and CATE range diagnostics: successful CIMAgD fits only.
+  diagnostic <- function(name, na) { x <- attr(result, name); if (is.null(x)) na else x }
   data.frame(as.list(result), success = !nzchar(error), error = error,
-             warning = paste(unique(warnings), collapse = " | "), stringsAsFactors = FALSE)
+             warning = paste(unique(warnings), collapse = " | "),
+             n_common_control = as.integer(diagnostic("common_control", NA_integer_)),
+             n_infeasible_control = as.integer(diagnostic("infeasible_control", NA_integer_)),
+             cate_outside = as.numeric(diagnostic("cate_outside", NA_real_)),
+             stringsAsFactors = FALSE)
 }
 
 sim_replication <- function(replication, p, seed) {
@@ -266,7 +291,7 @@ sim_replication <- function(replication, p, seed) {
   rng_seed <- as.integer((as.double(seed) + match(p$setting, sim_settings) * 10000000 +
                           p$scenario * 100000 + replication) %% 2147483646 + 1)
   set.seed(rng_seed, kind = "L'Ecuyer-CMRG")
-  methods <- c("CIMAgD", "IPD-PO", "IPD-GF", if (p$M == 5L) c("Meta", "Meta-reg"))
+  methods <- c("CIMAgD", "IPD-POR", "IPD-GF", if (p$M == 5L) c("Meta", "Meta-reg"))
   t0 <- proc.time()[[3]]
   d <- sim_generate(p)
   trial <- d[d$R == 1L, ]; target <- d[d$R == 0L, c("X1", "X2", "X3")]
@@ -291,10 +316,14 @@ sim_check_packages <- function(setting) {
   packages <- c("CIMAgD", if (startsWith(setting, "5trial")) c("meta", "metafor"))
   for (pkg in packages) if (!requireNamespace(pkg, quietly = TRUE))
     stop("Install package '", pkg, "' before running this setting.")
+  # 0.1.3 returns binary fits whose CATE leaves [-1, 1] (0.1.2 stopped) and keeps
+  # the trial-specific working control mean on ties; one-step GMM is retained.
+  arguments <- formals(CIMAgD::CIMA)
   required <- c("data_agd", "formula_cate", "formula_tilting", "mu_se", "q_target_shared",
-                "jacobian_diagnostics", "tilting_diagnostics", "gmm_method", "variance")
-  if (!all(required %in% names(formals(CIMAgD::CIMA))))
-    stop("Installed CIMAgD has an old interface; install the updated local package first.")
+                "jacobian_diagnostics", "tilting_diagnostics", "gmm_method", "method", "variance")
+  if (utils::packageVersion("CIMAgD") < "0.1.3" || !all(required %in% names(arguments)) ||
+      !"one-step" %in% eval(arguments$gmm_method))
+    stop("Installed CIMAgD is older than 0.1.3; install the updated local package first.")
   setNames(vapply(packages, function(x) as.character(utils::packageVersion(x)), ""), packages)
 }
 
@@ -360,7 +389,9 @@ sim_run <- function(setting, script_dir, args = commandArgs(trailingOnly = TRUE)
     run <- if (is.null(cl)) lapply(seq_len(opts$reps), sim_replication, p = p, seed = opts$seed) else
       parallel::parLapply(cl, seq_len(opts$reps), sim_replication, p = p, seed = opts$seed)
     results <- do.call(rbind, run)
-    payload <- list(schema_version = 1L, setting = setting, scenario_table = sim_grid(setting),
+    # Schema 3 (CIMAgD 0.1.3) adds n_infeasible_control and cate_outside; schema 2
+    # added n_common_control and the IPD-POR label (schema 1: IPD-PO).
+    payload <- list(schema_version = 3L, setting = setting, scenario_table = sim_grid(setting),
                     parameters = p, options = opts, package_versions = versions,
                     implementation_md5 = implementation_md5,
                     session_info = utils::sessionInfo(), results = results)

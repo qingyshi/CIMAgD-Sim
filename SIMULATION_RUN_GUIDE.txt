@@ -1,5 +1,5 @@
 CIMAgD simulation running guide
-Updated for this repository layout: 20 October 2026
+Updated for this repository layout and CIMAgD 0.1.3: 1 December 2026
 
 1. FILES AND WORKING DIRECTORY
 
@@ -34,7 +34,7 @@ without starting a simulation:
 
 2. DEPENDENCIES AND INSTALLATION
 
-Use R >= 4.1 and a compatible CIMAgD package source version.
+Use R >= 4.1 and CIMAgD 0.1.3 or later.
 
   Single-trial simulations: CIMAgD
   Five-trial simulations:   CIMAgD, meta, metafor
@@ -51,19 +51,31 @@ Install the dependencies once in an R session with internet access:
                    repos = "https://cloud.r-project.org")
 
 Matrix and quadprog are dependencies of CIMAgD. Obtain the CIMAgD source
-version associated with these simulations, then install it in R (replace the
-example path with the actual source directory containing DESCRIPTION):
+(version 0.1.3 or later), then install it in R (replace the example path with
+the actual source directory containing DESCRIPTION):
 
   install.packages("/absolute/path/to/CIMAgD", repos = NULL, type = "source")
 
 Package repository: https://github.com/qingyshi/CIMAgD
 
-Use the package implementation associated with the manuscript. An older
-installation may not support the CIMA() arguments used by these drivers.
-The drivers check for required packages and key interface arguments before
-running. If an old-interface error appears, install the compatible source
-and restart R. These checks do not establish that two package builds with
-the same version number contain identical code.
+The drivers check for the required packages before running and stop if the
+installed CIMAgD is older than 0.1.3 or lacks the CIMA() arguments they use.
+If this error appears, install a current source and restart R. These checks
+do not establish that two package builds with the same version number
+contain identical code.
+
+The drivers fit CIMAgD with one CATE common to all trials and the default
+one-step GMM weight; the reconstruction and Hansen two-step weightings are
+not used. Without a supplied covariance, CIMAgD reconstructs each trial's
+covariance from a working control-mean regression. It keeps the trial's own
+regression unless that fit is flagged (failure, unidentified terms,
+ill-conditioning, infeasible or active risk bounds, or zero residual
+variance) and a common regression fitted to all trials' control-arm reports
+is strictly more stable; a single trial always keeps its own. From version
+0.1.3, a fitted binary CATE that leaves [-1, 1] at some target covariate
+values no longer stops the fit (earlier versions stopped it). The fit is
+returned with a caution, which the drivers record as a warning; it counts
+as a successful fit.
 
 For reproducibility, retain the exact package source revision or archive and
 use the same R and package versions across devices. The scripts record
@@ -189,6 +201,22 @@ row, including failures. Failed fits are never replaced or resimulated.
 Successful command completion does not imply every method fit succeeded;
 review the reported failure counts and saved fitting messages.
 
+The methods are CIMAgD, IPD-POR (pseudo-outcome regression), IPD-GF
+(g-formula) and, in the five-trial settings, Meta and Meta-reg. For
+successful CIMAgD fits, the results also record:
+
+  n_common_control      Trials whose covariance reconstruction used the
+                        common working control mean (always 0 with a
+                        single trial)
+  n_infeasible_control  Trials whose working risks were projected because
+                        no working control mean met the risk bounds
+  cate_outside          Binary outcomes: share of target points at which
+                        the fitted CATE leaves [-1, 1]
+
+Result files have schema version 3. The summary script also reads schema 1
+and 2 files written with earlier package versions; schema 1 files label the
+pseudo-outcome regression IPD-PO, which is read as IPD-POR.
+
 8. SUMMARIZATION
 
 After the full simulations have finished:
@@ -212,14 +240,19 @@ The script creates a separate output folder for each available setting:
   fit_counts.tex     Successful and attempted fits; their difference is failures
   mse_mae.tex        Mean squared error and mean absolute error
   mcse.tex           Monte Carlo standard errors, one table per method
-  figure.pdf         Four-panel bias, variance, coverage, and MSE figure
-  figure.png         The same figure at 13 x 7 inches and 300 dpi
+  figure.pdf         Bias, variance, MSE, and coverage stacked on one scenario
+                     axis, with each scenario's factor levels tabulated beneath
+  figure.png         The same figure at 10 x 10 inches and 300 dpi
   figure.eps         EPS version of the figure
-  summary.rds        Numeric summaries and scenario metadata
+  summary.rds        Numeric summaries, scenario metadata, and the working
+                     control and CATE-range summaries by scenario
   fit_messages.rds   Replication records with fitting errors or warnings
-  fit_messages.txt   Human-readable fitting messages
+  fit_messages.txt   Human-readable fitting messages, with use of the common
+                     working control mean and CIMAgD fits whose CATE leaves
+                     [-1, 1] (with their coverage), by scenario
 
-Bias, variance, MSE, MAE, and coverage condition on successful fits.
+Bias, variance, MSE, MAE, and coverage condition on successful fits,
+including CIMAgD fits returned with a caution.
 summary.rds additionally contains coverage_all: the proportion of ALL
 attempted fits that both succeed and cover the truth, with failures counted
 as uncovered. This measure is not included in coverage.tex.
